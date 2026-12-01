@@ -28,12 +28,43 @@ from .models import (
     User,
     WorkflowExecution,
 )
-from .schemas import ApprovalAction, RequestCreate, RequestPatch, SettingsPatch
+from .schemas import (
+    ApprovalAction,
+    KnowledgeSearch,
+    RequestCreate,
+    RequestPatch,
+    SettingsPatch,
+)
 from .agents import AIProviderError, process_request
 from .passwords import hash_password, verify_password
 
 
 Base.metadata.create_all(bind=engine)
+
+if engine.url.get_backend_name() == "sqlite":
+    with engine.begin() as connection:
+        columns = {
+            row[1]
+            for row in connection.exec_driver_sql(
+                "PRAGMA table_info(knowledge_documents)"
+            ).fetchall()
+        }
+        if "knowledge_documents" in [
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        ]:
+            additions = (
+                ("ingestion_status", "VARCHAR NOT NULL DEFAULT 'Pending'"),
+                ("ingestion_error", "TEXT"),
+                ("chunk_count", "INTEGER NOT NULL DEFAULT 0"),
+            )
+            for name, definition in additions:
+                if name not in columns:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE knowledge_documents ADD COLUMN {name} {definition}"
+                    )
 
 limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(
@@ -414,7 +445,14 @@ def process(
     db.add(workflow)
     db.flush()
     try:
-        result = process_request(row.sender, row.subject, row.message)
+        result = process_request(
+            row.sender,
+            row.subject,
+            row.message,
+            db=db,
+            request_id=request_id,
+            organization_id=principal["organization_id"],
+        )
         row.category = result["classification"]["intent"]
         row.department = result["routing"]["department"]
         row.priority = result["priority"]["priority"]
@@ -502,6 +540,18 @@ def ai_executions(
         }
         for row in rows
     ]
+
+
+@app.get("/api/requests/{request_id}/agents")
+def request_agent_executions(
+    request_id: str,
+    db: Session = Depends(get_db),
+    principal=Depends(current_principal),
+):
+    request_row = db.get(BusinessRequest, request_id)
+    if not request_row or not organization_filter(request_row, principal):
+        raise HTTPException(404, "Request not found")
+    return ai_executions(request_id, db, principal)
 
 
 @app.get("/api/approvals")
@@ -616,10 +666,13 @@ def knowledge_upload(
     else:
         try:
             from pypdf import PdfReader
-
-            text = "\n".join(
-                page.extract_text() or "" for page in PdfReader(BytesIO(content)).pages
-            )
+            reader = PdfReader(BytesIO(content))
+            page_chunks = []
+            for page_number, page in enumerate(reader.pages, start=1):
+                page_text = page.extract_text() or ""
+                if page_text.strip():
+                    page_chunks.append(f"\n[Page {page_number}]\n{page_text}")
+            text = "\n".join(page_chunks)
         except Exception as exc:
             raise HTTPException(400, "Unable to read PDF") from exc
     row = KnowledgeDocument(
@@ -627,16 +680,35 @@ def knowledge_upload(
         filename=file.filename,
         content_type=file.content_type,
         text_content=text,
+        ingestion_status="Pending",
     )
     db.add(row)
-    audit(
-        db, principal, "upload", "knowledge_document", "", {"filename": file.filename}
-    )
+    db.flush()
+    audit(db, principal, "upload", "knowledge_document", row.id, {"filename": file.filename})
+    try:
+        from .rag import RagStore, clean_text, split_text
+
+        cleaned = clean_text(text)
+        chunks = split_text(cleaned)
+        chunk_count = RagStore().add_document(
+            row.id,
+            principal["organization_id"],
+            row.filename,
+            chunks,
+        )
+        row.chunk_count = chunk_count
+        row.ingestion_status = "Completed" if chunk_count else "No Text"
+    except Exception as exc:
+        row.ingestion_status = "Failed"
+        row.ingestion_error = str(exc)
     db.commit()
     db.refresh(row)
     return {
         "id": row.id,
         "filename": row.filename,
+        "ingestion_status": row.ingestion_status,
+        "ingestion_error": row.ingestion_error,
+        "chunk_count": row.chunk_count,
         "created_at": row.created_at.isoformat(),
     }
 
@@ -657,10 +729,52 @@ def knowledge_documents(
             "id": row.id,
             "filename": row.filename,
             "content_type": row.content_type,
+            "ingestion_status": row.ingestion_status,
+            "ingestion_error": row.ingestion_error,
+            "chunk_count": row.chunk_count,
             "created_at": row.created_at.isoformat(),
         }
         for row in rows
     ]
+
+
+@app.get("/api/knowledge/documents/{document_id}")
+def knowledge_document_detail(
+    document_id: str,
+    db: Session = Depends(get_db),
+    principal=Depends(current_principal),
+):
+    row = db.get(KnowledgeDocument, document_id)
+    if not row or not organization_filter(row, principal):
+        raise HTTPException(404, "Document not found")
+    return {
+        "id": row.id,
+        "filename": row.filename,
+        "content_type": row.content_type,
+        "text_length": len(row.text_content),
+        "ingestion_status": row.ingestion_status,
+        "ingestion_error": row.ingestion_error,
+        "chunk_count": row.chunk_count,
+        "created_at": row.created_at.isoformat(),
+    }
+
+
+@app.post("/api/knowledge/search")
+def knowledge_search(
+    payload: KnowledgeSearch,
+    db: Session = Depends(get_db),
+    principal=Depends(current_principal),
+):
+    try:
+        from .rag import RagStore
+
+        result = RagStore().search(
+            payload.query,
+            principal["organization_id"],
+        )
+    except Exception as exc:
+        raise HTTPException(503, f"Knowledge search unavailable: {exc}") from exc
+    return result
 
 
 @app.delete("/api/knowledge/documents/{document_id}", status_code=204)
@@ -672,6 +786,11 @@ def delete_document(
     row = db.get(KnowledgeDocument, document_id)
     if not row or not organization_filter(row, principal):
         raise HTTPException(404, "Document not found")
+    try:
+        from .rag import RagStore
+        RagStore().delete_document(document_id)
+    except Exception as exc:
+        raise HTTPException(500, f"Unable to delete document vectors: {exc}") from exc
     db.delete(row)
     db.commit()
 
@@ -731,7 +850,7 @@ def retry_workflow(
 
 def process_workflow_for_request(request_id: str, db: Session, principal: dict):
     row = db.get(BusinessRequest, request_id)
-    if not row:
+    if not row or not organization_filter(row, principal):
         raise HTTPException(404, "Request not found")
     workflow = WorkflowExecution(
         organization_id=principal["organization_id"],
@@ -741,7 +860,14 @@ def process_workflow_for_request(request_id: str, db: Session, principal: dict):
     )
     db.add(workflow)
     db.flush()
-    result = process_request(row.sender, row.subject, row.message)
+    result = process_request(
+        row.sender,
+        row.subject,
+        row.message,
+        db=db,
+        request_id=request_id,
+        organization_id=principal["organization_id"],
+    )
     row.category = result["classification"]["intent"]
     row.department = result["routing"]["department"]
     row.priority = result["priority"]["priority"]

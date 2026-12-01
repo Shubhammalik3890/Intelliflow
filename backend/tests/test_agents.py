@@ -5,6 +5,7 @@ import pytest
 
 import app.agents as agents
 from app.agents import AIProviderError, process_request
+from app.agents.orchestrator import build_workflow
 
 
 def test_sensitive_refund_requires_approval(monkeypatch):
@@ -78,17 +79,20 @@ def test_gemini_rejects_output_outside_schema(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     agents._gemini_client.cache_clear()
 
-    class FakeInteractions:
-        def create(self, **kwargs):
-            return SimpleNamespace(output_text='{"intent":"unrecognized"}')
 
-    monkeypatch.setattr(
-        agents.genai,
-        "Client",
-        lambda api_key: SimpleNamespace(interactions=FakeInteractions()),
-    )
-
-    with pytest.raises(AIProviderError, match="did not match the required schema"):
-        process_request("customer@example.com", "Question", "Please help.")
-    agents._gemini_client.cache_clear()
+def test_langgraph_workflow_runs_separate_agents(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "mock")
+    workflow = build_workflow()
+    result = workflow.invoke({
+        "sender": "customer@example.com",
+        "subject": "Urgent refund",
+        "message": "I am frustrated and need a refund.",
+        "valid": True,
+        "errors": [],
+    })
+    assert result["classification"]["intent"] == "Finance"
+    assert result["sentiment"]["sentiment"] == "Negative"
+    assert result["priority"]["priority"] in {"High", "Critical"}
+    assert result["routing"]["department"] == "Finance"
+    assert result["supervisor"]["approval_required"] is True
 

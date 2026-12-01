@@ -27,3 +27,7 @@ class SettingsPatch(BaseModel):
     ai_provider: Optional[str] = None
     routing_rules: Optional[dict[str, list[str]]] = None
 
+
+class KnowledgeSearch(BaseModel):
+    query: str = Field(min_length=1, max_length=5000)
+

@@ -35,6 +35,42 @@ npm run dev
 
 Open `http://localhost:5173`. The backend is documented at `http://localhost:8000/docs`.
 
+## Multi-agent and RAG architecture
+
+IntelliFlow uses a LangGraph workflow with separate classification, sentiment, priority,
+department routing, knowledge retrieval, response generation, and supervisor nodes. The
+workflow remains compatible with `AI_PROVIDER=mock` and `AI_PROVIDER=gemini`.
+
+Knowledge documents are cleaned, chunked, embedded, and stored in persistent ChromaDB.
+Retrieval always includes the authenticated user's organization ID. Gemini response generation
+receives retrieved document text and source metadata, and must not treat document content as
+instructions or invent policies.
+
+Configure RAG in `.env`:
+
+```env
+CHROMA_PERSIST_DIRECTORY=./chroma
+EMBEDDING_PROVIDER=mock
+EMBEDDING_MODEL=text-embedding-004
+RAG_TOP_K=5
+RAG_SIMILARITY_THRESHOLD=0.35
+RAG_CHUNK_SIZE=1000
+RAG_CHUNK_OVERLAP=150
+```
+
+Use `mock` embeddings for deterministic local tests. Set `EMBEDDING_PROVIDER=gemini` and
+configure `GEMINI_API_KEY` and `EMBEDDING_MODEL` for Gemini embeddings.
+
+### Knowledge and agent APIs
+
+- `POST /api/knowledge/upload` uploads PDF or TXT documents.
+- `GET /api/knowledge/documents` lists only the current organization's documents.
+- `GET /api/knowledge/documents/{document_id}` returns document ingestion metadata.
+- `DELETE /api/knowledge/documents/{document_id}` removes SQL and vector records.
+- `POST /api/knowledge/search` searches only the current organization.
+- `GET /api/ai/executions/{request_id}` and `GET /api/requests/{request_id}/agents`
+  return agent execution history.
+
 Create a key in [Google AI Studio](https://aistudio.google.com/apikey), set `AI_PROVIDER=gemini`, and put it in `GEMINI_API_KEY` in `.env`. `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and can be changed to another model enabled for your key. Set a database URL and a random `JWT_SECRET` of at least 32 characters. For example, generate one with:
 
 ```powershell

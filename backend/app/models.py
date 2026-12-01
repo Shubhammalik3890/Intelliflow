@@ -107,6 +107,9 @@ class KnowledgeDocument(Base):
     filename: Mapped[str] = mapped_column(String)
     content_type: Mapped[str] = mapped_column(String)
     text_content: Mapped[str] = mapped_column(Text)
+    ingestion_status: Mapped[str] = mapped_column(String, default="Pending")
+    ingestion_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

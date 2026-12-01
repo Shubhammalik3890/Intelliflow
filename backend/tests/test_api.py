@@ -10,7 +10,8 @@ os.environ["JWT_SECRET"] = "test-only-jwt-secret-long-enough-for-tests"
 os.environ["AI_PROVIDER"] = "mock"
 
 from app.main import app
-from app.core import JWT_ALGORITHM, JWT_SECRET
+from app.core import JWT_ALGORITHM, JWT_SECRET, SessionLocal
+from app.models import User
 
 
 @pytest.fixture
@@ -173,4 +174,65 @@ def test_create_request_rate_limit_returns_429(client):
 
     assert all(response.status_code == 201 for response in responses[:30])
     assert responses[30].status_code == 429
+
+
+def test_request_processing_records_agent_executions(client):
+    headers = auth_headers(client)
+    created = client.post("/api/requests", json={
+        "sender": "customer@example.com",
+        "subject": "Technical issue",
+        "message": "The server is down and customers cannot log in.",
+    }, headers=headers)
+    request_id = created.json()["id"]
+
+    processed = client.post(f"/api/ai/process/{request_id}", headers=headers)
+    assert processed.status_code == 200
+
+    executions = client.get(f"/api/ai/executions/{request_id}", headers=headers)
+    assert executions.status_code == 200
+    items = executions.json()
+    assert items
+    assert {item["agent_name"] for item in items} >= {
+        "Classification",
+        "Sentiment Analysis",
+        "Priority Assessment",
+        "Department Routing",
+        "Knowledge Retrieval",
+        "Response Generation",
+        "Supervisor",
+    }
+
+
+def test_txt_knowledge_upload_search_and_delete(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("CHROMA_PERSIST_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "mock")
+    monkeypatch.setenv("RAG_SIMILARITY_THRESHOLD", "-1")
+    headers = auth_headers(client)
+    me = client.get("/api/auth/me", headers=headers).json()
+    with SessionLocal() as db:
+        user = db.get(User, me["sub"])
+        user.role = "Manager"
+        db.commit()
+
+    uploaded = client.post(
+        "/api/knowledge/upload",
+        files={"file": ("policy.txt", b"Employee leave is 20 days per year.", "text/plain")},
+        headers=headers,
+    )
+    assert uploaded.status_code == 200
+    assert uploaded.json()["ingestion_status"] == "Completed"
+
+    searched = client.post(
+        "/api/knowledge/search",
+        json={"query": "employee annual leave"},
+        headers=headers,
+    )
+    assert searched.status_code == 200
+    assert searched.json()["rag_used"] is True
+
+    deleted = client.delete(
+        f"/api/knowledge/documents/{uploaded.json()['id']}",
+        headers=headers,
+    )
+    assert deleted.status_code == 204
 
